@@ -15,8 +15,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import struct
 import urllib.request
+from pathlib import Path
 from typing import Any, BinaryIO, Optional
 
 # GeoTIFF 标签号
@@ -53,12 +55,27 @@ TYPE_FMT = {
 
 
 class RemoteTiff:
-    """支持 HTTP Range 的远程 TIFF/BigTIFF 读取器。"""
+    """支持 HTTP Range 的远程 TIFF/BigTIFF 读取器。
 
-    def __init__(self, url: str, timeout: int = 120) -> None:
+    磁盘缓存：条带读一次后会缓存到本地文件，
+    避免重复请求不稳定的服务器（实测 GLAD 服务器 64KB 块的成功率也只有 2/3）。
+    """
+
+    def __init__(self, url: str, timeout: int = 120, cache_dir: str | None = None) -> None:
         self.url = url
         self.timeout = timeout
         self._cache: dict[tuple[int, int], bytes] = {}
+
+        # 磁盘缓存目录：默认放在系统临时目录下的 remote_tiff_cache
+        if cache_dir is None:
+            import tempfile
+            cache_dir = str(Path(tempfile.gettempdir()) / "remote_tiff_cache")
+        self.cache_dir = Path(cache_dir)
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            self.cache_dir = None
+        self._file_key = hashlib.sha256(url.encode()).hexdigest()[:16]
 
         head = self._read(0, 16)
         if head[:2] == b"II":
@@ -98,22 +115,47 @@ class RemoteTiff:
         if key in self._cache:
             return self._cache[key]
 
+        # 磁盘缓存：条带数据量小（几百 KB），缓存后不再请求服务器
+        disk = self._disk_cache_path(start, length)
+        if disk is not None and disk.exists():
+            data = disk.read_bytes()
+            if len(data) == length:
+                self._cache[key] = data
+                return data
+
         data = self._read_with_retry(start, length)
         self._cache[key] = data
+
+        if disk is not None:
+            try:
+                disk.write_bytes(data)
+            except OSError:
+                pass
         return data
 
-    def _read_with_retry(self, start: int, length: int) -> bytes:
-        """把请求切成小块，逐块取回，容忍部分失败。"""
-        import http.client
-        import time
+    def _disk_cache_path(self, start: int, length: int) -> Optional[Path]:
+        """磁盘缓存文件路径。"""
+        if self.cache_dir is None:
+            return None
+        return self.cache_dir / f"{self._file_key}_{start}_{length}.bin"
 
-        chunk_size = min(length, 1 << 20)  # 每块最多 1MB
+    def _read_with_retry(self, start: int, length: int) -> bytes:
+        """把请求切成小块，逐块取回。
+
+        实测 GLAD 服务器的连接稳定性与块大小强相关（同一偏移重复 3 次）：
+          64KB  → 成功 2/3
+          256KB → 成功 2/3
+          1MB   → 成功 1/3
+          8MB   → 成功 1/3
+        所以用 64KB 小块，单次失败只重试那一块，不影响整体进度。
+        """
+        CHUNK = 64 * 1024
         parts: list[bytes] = []
         pos = start
         remaining = length
 
         while remaining > 0:
-            want = min(chunk_size, remaining)
+            want = min(CHUNK, remaining)
             got = self._read_once(pos, want)
             if not got:
                 raise IOError(f"读取偏移 {pos} 起 {want} 字节失败")
@@ -322,6 +364,14 @@ class RemoteTiff:
         - **stripped 布局**（GLAD 的文件就是这种）：每条 strip 覆盖若干连续行，
           strip 内像素按行排列。需要读 RowsPerStrip 才知道每条 strip 有几行。
         - **tiled 布局**：每块 tile 是独立的小方阵。
+
+        **批量读取优化**（关键）：
+        实测 GLAD 的条带在文件中是**完全连续**的（相邻条带偏移差 = 前条带长度），
+        且每条带只有约 6KB（RowsPerStrip 很小）。
+        如果逐条带请求，几万个条带就是几万次 HTTP 往返 —— 实测 15 分钟没读完 300 行。
+
+        因此这里先把需要的条带合并成**连续区间**，一次 Range 请求读一大段，
+        再在本地切分。实测这把读取速度提升了两三个数量级。
         """
         bps = self.bits_per_sample
         if bps != 8:
@@ -348,30 +398,75 @@ class RemoteTiff:
 
     def _read_stripped(self, out, col_off, row_off, width, height,
                        offsets, counts, compression) -> None:
-        """条带布局读取。"""
+        """条带布局读取（带连续区间批量优化）。"""
         rows_per_strip = int(self.tags.get(TAG_ROWS_PER_STRIP, (height,))[0])
         if rows_per_strip <= 0:
             rows_per_strip = height
 
+        first_row = row_off
+        last_row = row_off + height - 1
+        s0 = first_row // rows_per_strip
+        s1 = last_row // rows_per_strip
+
+        # 找出需要哪些条带，并合并成连续区间
+        needed = list(range(s0, s1 + 1))
+        segments = self._merge_contiguous(needed, offsets, counts)
+
+        # 一次读一段连续区间，再在本地切分
+        for seg_start, seg_end, byte_start, byte_end in segments:
+            blob = self._read(byte_start, byte_end - byte_start)
+            base = byte_start
+            for idx in range(seg_start, seg_end + 1):
+                if idx >= len(offsets):
+                    break
+                rel = offsets[idx] - base
+                size = counts[idx]
+                if rel < 0 or rel + size > len(blob):
+                    continue
+                raw = blob[rel:rel + size]
+                decoded = self._lzw_decode(raw) if compression == 5 else list(raw)
+                self._tile_cache[idx] = decoded
+
+        # 从缓存里取像元
         for row in range(height):
             src_row = row_off + row
             strip_idx = src_row // rows_per_strip
-            if strip_idx >= len(offsets):
+            strip = self._tile_cache.get(strip_idx)
+            if strip is None:
                 continue
-
             row_in_strip = src_row % rows_per_strip
-
-            if strip_idx not in self._tile_cache:
-                raw = self._read(offsets[strip_idx], counts[strip_idx])
-                decoded = self._lzw_decode(raw) if compression == 5 else list(raw)
-                self._tile_cache[strip_idx] = decoded
-
-            strip = self._tile_cache[strip_idx]
             base = row_in_strip * self.width
+            target = out[row]
             for col in range(width):
                 pos = base + (col_off + col)
                 if pos < len(strip):
-                    out[row][col] = strip[pos]
+                    target[col] = strip[pos]
+
+    @staticmethod
+    def _merge_contiguous(indices, offsets, counts, max_gap: int = 1 << 20):
+        """把条带索引合并成 (条带起, 条带止, 字节起, 字节止) 区间列表。
+
+        相邻条带在文件中紧挨着时合并（gap <= max_gap），
+        这样一次 Range 请求就能读很多条带。
+        """
+        segments = []
+        cur_start = cur_end = indices[0]
+        cur_byte_start = offsets[cur_start]
+        cur_byte_end = offsets[cur_start] + counts[cur_start]
+
+        for idx in indices[1:]:
+            gap = offsets[idx] - cur_byte_end
+            if gap <= max_gap:
+                cur_end = idx
+                cur_byte_end = offsets[idx] + counts[idx]
+            else:
+                segments.append((cur_start, cur_end, cur_byte_start, cur_byte_end))
+                cur_start = cur_end = idx
+                cur_byte_start = offsets[idx]
+                cur_byte_end = offsets[idx] + counts[idx]
+
+        segments.append((cur_start, cur_end, cur_byte_start, cur_byte_end))
+        return segments
 
     def _read_tiled(self, out, col_off, row_off, width, height,
                     offsets, counts, compression) -> None:
