@@ -1,0 +1,16 @@
+# 统一换行符，避免 Windows/Linux 混用导致的 diff 噪声
+* text=auto eol=lf
+
+*.py    text eol=lf
+*.md    text eol=lf
+*.json  text eol=lf
+*.csv   text eol=lf
+*.js    text eol=lf
+*.css   text eol=lf
+*.html  text eol=lf
+
+*.png   binary
+*.jpg   binary
+*.pdf   binary
+*.zip   binary
+*.db    binary

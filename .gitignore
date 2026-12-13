@@ -1,0 +1,47 @@
+# ===== 密钥：绝对不能提交 =====
+.env
+.env.*
+!.env.example
+*.key
+secrets/
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ===== 原始数据：体积大，不入库（可由下载脚本重新获取）=====
+data/raw/*
+!data/raw/.gitkeep
+
+# ===== 处理后数据：可重新生成，不入库 =====
+data/processed/*
+!data/processed/.gitkeep
+
+# ===== 人工标注/确认结果：必须入库（人工劳动成果，丢了无法复现）=====
+# data/groundtruth/ 下的文件默认入库
+
+# ===== 模型文件 =====
+models/*.pkl
+models/*.joblib
+
+# ===== 日志 =====
+logs/*.jsonl
+
+# ===== IDE =====
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# ===== 文档产物 =====
+*.pdf
+!docs/*.md
