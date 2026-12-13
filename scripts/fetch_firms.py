@@ -91,16 +91,29 @@ def download_with_resume(url: str, dest: Path, max_retries: int = MAX_RETRIES) -
     return False
 
 
-def load_env_key() -> str:
-    """从 .env 读取 FIRMS_MAP_KEY。"""
+def load_env_value(name: str) -> str:
+    """从 .env 读取指定配置项。找不到返回空串。
+
+    .env 里的占位符（如 sk-你的key）视为未配置。
+    """
     env_file = Path(__file__).resolve().parents[1] / ".env"
     if not env_file.exists():
         return ""
+    prefix = f"{name}="
     for raw in env_file.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
-        if line.startswith("FIRMS_MAP_KEY="):
-            return line.split("=", 1)[1].strip().strip('"').strip("'")
+        if line.startswith(prefix):
+            value = line.split("=", 1)[1].strip().strip('"').strip("'")
+            # 跳过模板占位符
+            if not value or "你的" in value or "here" in value.lower():
+                return ""
+            return value
     return ""
+
+
+def load_env_key() -> str:
+    """从 .env 读取 FIRMS_MAP_KEY。"""
+    return load_env_value("FIRMS_MAP_KEY")
 
 
 def main() -> int:
