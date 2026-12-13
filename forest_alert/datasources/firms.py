@@ -51,6 +51,15 @@ CONFIDENCE_MAP = {
     "h": "high", "high": "high",
 }
 
+# MODIS_SP 的 confidence 字段是 0-100 的数值概率，不是字符串。
+# 实测 2024-07-01 云南数据：confidence = "65"（即 65% 置信）
+# 这与 VIIRS 的 l/n/h 是完全不同的编码方式，必须单独处理。
+MODIS_SP_CONFIDENCE_CUT = {
+    "low": (0, 50),        # < 50
+    "nominal": (50, 85),   # 50 ~ 85
+    "high": (85, 101),     # >= 85
+}
+
 CONFIDENCE_SCORES = {"low": 0.3, "nominal": 0.6, "high": 1.0}
 
 BJT = timezone(timedelta(hours=8))
@@ -82,6 +91,11 @@ class FireRecord:
     scan: Optional[int] = None
     track: Optional[int] = None
     version: Optional[str] = None
+
+    # SP 产品专有字段：火点类型（0=山火/林火, 1=农业用火, 2=其他）
+    # NRT 产品没有此字段，为 None
+    fire_type: Optional[int] = None
+    is_agriculture: Optional[bool] = None
 
     # 判别阶段回填
     cluster_id: Optional[int] = None
@@ -158,14 +172,33 @@ def _normalize_satellite(raw: str) -> str:
 
 
 def _normalize_confidence(raw: str) -> Optional[str]:
-    """置信度归一化。返回 None 表示无法识别。"""
-    if not raw:
+    """置信度归一化。返回 None 表示无法识别。
+
+    必须兼容三种编码方式（实测）：
+      1. VIIRS NRT / SP：字符串缩写 l / n / h
+      2. MODIS NRT：字符串全称 low / nominal / high
+      3. MODIS SP：**数值 0-100**，如 "65" 表示 65% 置信
+    第 3 种最容易被漏掉 —— 它看起来像个无关的数字，
+    如果直接当字符串处理会走到"未知置信度"分支被整行丢弃。
+    """
+    if raw is None:
         return None
-    key = raw.strip().lower()
+    key = str(raw).strip().lower()
+    if not key:
+        return None
     if key in CONFIDENCE_MAP:
         return CONFIDENCE_MAP[key]
-    # 有些版本写 "Nominal"（首字母大写）或 "Low"
-    return CONFIDENCE_MAP.get(key.lower())
+    # MODIS_SP 的数值置信度
+    try:
+        numeric = float(key)
+    except ValueError:
+        return None
+    if not 0.0 <= numeric <= 100.0:
+        return None
+    for level, (low, high) in MODIS_SP_CONFIDENCE_CUT.items():
+        if low <= numeric < high:
+            return level
+    return "nominal"
 
 
 def _parse_acq_time(date_raw: str, time_raw: str) -> Optional[datetime]:
@@ -250,6 +283,17 @@ def normalize_row(row: dict[str, Any], stats: LoadStats) -> Optional[FireRecord]
         f"_{lat:.3f}_{lon:.3f}"
     )
 
+    # 亮温字段名随产品不同：
+    #   VIIRS         → bright_ti4 / bright_ti5
+    #   MODIS         → brightness / bright_t31
+    #   MODIS NRT     → brightness（旧版字段名）
+    # 统一映射到内部 bright_ti4 / bright_ti5
+    bright_ti4 = _to_float(row.get("bright_ti4")) or _to_float(row.get("brightness"))
+    bright_ti5 = _to_float(row.get("bright_ti5")) or _to_float(row.get("bright_t31"))
+
+    # SP 产品多一个 type 字段（0=山火, 1=农业用火等），NRT 没有
+    fire_type = row.get("type")
+
     record = FireRecord(
         record_id=record_id,
         satellite=satellite,
@@ -261,13 +305,15 @@ def normalize_row(row: dict[str, Any], stats: LoadStats) -> Optional[FireRecord]
         acq_bjt=acq_utc.astimezone(BJT).isoformat(),
         confidence=confidence,
         confidence_score=CONFIDENCE_SCORES[confidence],
-        bright_ti4=_to_float(row.get("bright_ti4")),
-        bright_ti5=_to_float(row.get("bright_ti5")),
+        bright_ti4=bright_ti4,
+        bright_ti5=bright_ti5,
         frp=_to_float(row.get("frp")),
         daynight=(str(row.get("daynight")).strip() or None),
         scan=_to_int(row.get("scan")),
         track=_to_int(row.get("track")),
         version=(str(row.get("version")).strip() or None),
+        fire_type=(_to_int(fire_type) if fire_type is not None else None),
+        is_agriculture=(None if fire_type is None else _to_int(fire_type) == 1),
     )
 
     stats.parsed += 1

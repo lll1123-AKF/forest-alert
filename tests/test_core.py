@@ -278,3 +278,61 @@ def test_plan_ordering_distinguishes_risk():
     scores = [item["score"] for item in plan["ranked"]]
     assert len(set(scores)) == len(scores), "排序得分必须互不相同"
     assert plan["ranked"][0]["id"] == "high"
+
+
+# --------------------------------------------------------------------------
+# FIRMS SP 产品专有格式（实测发现）
+# --------------------------------------------------------------------------
+
+
+def test_normalize_modis_sp_numeric_confidence():
+    """MODIS_SP 的 confidence 是 0-100 数值，不是字符串。
+
+    实测：2024-07-01 云南 MODIS_SP 数据 confidence = "65"。
+    如果当字符串处理会走进"未知置信度"分支，整行被丢弃。
+    """
+    stats = LoadStats()
+    rec = normalize_row(_row(confidence="65", satellite="Aqua"), stats)
+    assert rec is not None, "MODIS_SP 数值置信度不应导致丢行"
+    assert rec.confidence == "nominal"
+    assert stats.dropped == 0
+
+
+def test_normalize_modis_sp_confidence_thresholds():
+    stats = LoadStats()
+    assert normalize_row(_row(confidence="30"), stats).confidence == "low"
+    assert normalize_row(_row(confidence="50"), stats).confidence == "nominal"
+    assert normalize_row(_row(confidence="84"), stats).confidence == "nominal"
+    assert normalize_row(_row(confidence="85"), stats).confidence == "high"
+    assert normalize_row(_row(confidence="100"), stats).confidence == "high"
+
+
+def test_normalize_modis_brightness_field_alias():
+    """MODIS 用 brightness / bright_t31，VIIRS 用 bright_ti4 / bright_ti5。"""
+    stats = LoadStats()
+    rec = normalize_row(
+        _row(satellite="Aqua", brightness="313.1", bright_t31="298.5",
+             bright_ti4="", bright_ti5=""),
+        stats,
+    )
+    assert rec.bright_ti4 == pytest.approx(313.1)
+    assert rec.bright_ti5 == pytest.approx(298.5)
+
+
+def test_normalize_sp_type_field():
+    """SP 产品的 type 字段：0=山火, 1=农业用火。"""
+    stats = LoadStats()
+    rec = normalize_row(_row(type="0"), stats)
+    assert rec.fire_type == 0
+    assert rec.is_agriculture is False
+
+    rec2 = normalize_row(_row(type="1"), stats)
+    assert rec2.is_agriculture is True
+
+
+def test_normalize_nrt_has_no_type_field():
+    """NRT 产品没有 type 字段，应为 None 而不是 0。"""
+    stats = LoadStats()
+    rec = normalize_row(_row(), stats)
+    assert rec.fire_type is None
+    assert rec.is_agriculture is None
