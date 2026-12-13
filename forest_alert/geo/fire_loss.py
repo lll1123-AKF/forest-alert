@@ -63,15 +63,37 @@ FIRE_VALUES = (2, 3, 4, 5)
 
 
 class FireLossGrid:
-    """火致林损栅格的按行读取器。"""
+    """火致林损栅格的按行读取器。
+
+    ## 性能约束（实测）
+
+    GLAD 服务器对**单连接**极慢，但**并发有效**：
+
+    | 策略 | 实测 |
+    |---|---|
+    | 64KB 块 · 单线程 | 1.9 KB/s（324s 读 500 行） |
+    | 64KB 块 · 8 线程 | **17.6 KB/s**（512KB 用 29s，全部成功） |
+    | 8MB 单块 | 服务器中途掐断，只收到 184 KB |
+    | 32MB 单块 | 收到 0 字节 |
+
+    **结论：64KB 小块 + 多线程并发**。按 8 线程 17.6 KB/s 估算，
+    读云南全域（44000~76000 行，约 39MB）需要 **约 38 分钟**。
+
+    首次打开文件（读 352K 项的偏移表）需要 **约 570 秒**，
+    但元数据已缓存到 `%TEMP%/remote_tiff_cache/`，之后秒开。
+
+    每行的 LZW 解码耗时可忽略（20 行含解码不到 1 秒）。
+    """
 
     def __init__(self, tile: str = "SEA-AUS", annual: bool = False,
-                 timeout: int = 120, cache_dir: Optional[str] = None) -> None:
+                 timeout: int = 120, cache_dir: Optional[str] = None,
+                 workers: int = 8) -> None:
         if tile not in TILE_FILES:
             raise ValueError(f"未知分幅 {tile}，可选：{list(TILE_FILES)}")
 
         self.tile = tile
         self.annual = annual
+        self.workers = workers
         filename = TILE_FILES[tile]
         if annual:
             filename = filename.replace(".tif", "_annual.tif")
@@ -147,7 +169,9 @@ class FireLossGrid:
             byte_start = offsets[first]
             byte_end = offsets[last] + counts[last]
 
-            blob = self.tiff._read(byte_start, byte_end - byte_start)
+            # 并行读取：单线程只有 1.9 KB/s，8 线程能到 17.6 KB/s
+            blob = self.tiff.read_parallel(byte_start, byte_end - byte_start,
+                                            workers=self.workers)
             base = byte_start
 
             for row in pending:

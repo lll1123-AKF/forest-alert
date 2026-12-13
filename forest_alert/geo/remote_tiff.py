@@ -147,6 +147,62 @@ class RemoteTiff:
 
     # ---------- 底层 Range 读取 ----------
 
+    def read_parallel(self, start: int, length: int, workers: int = 8,
+                      chunk: int = 64 * 1024) -> bytes:
+        """并行读取一段字节区间。
+
+        **为什么要并行**（实测）：
+        单线程读 GLAD 只有 1.9 KB/s，8 线程并发能到 17.6 KB/s，快 9 倍。
+        服务器对单连接限速，但允许多连接并行。
+
+        ⚠️ **每个线程必须用独立的连接**。持久连接不能跨线程共享，
+        否则会触发 `Request-sent` / `HTTPResponse has no attribute 'fp'`。
+        """
+        import concurrent.futures
+        import threading
+
+        if length <= 0:
+            return b""
+
+        # 先查磁盘缓存，命中的块直接用
+        chunks: list[tuple[int, int, Optional[Path]]] = []
+        for pos in range(start, start + length, chunk):
+            size = min(chunk, start + length - pos)
+            chunks.append((pos, size, self._disk_cache_path(pos, size)))
+
+        todo = []
+        results: dict[int, bytes] = {}
+        for pos, size, disk in chunks:
+            if disk is not None and disk.exists():
+                data = disk.read_bytes()
+                if len(data) == size:
+                    results[pos] = data
+                    continue
+            todo.append((pos, size, disk))
+
+        if todo:
+            # 线程局部存储：每个线程有自己的持久连接
+            local = threading.local()
+
+            def fetch(item):
+                pos, size, disk = item
+                data = self._read_with_retry(pos, size, conn_attr=local)
+                if disk is not None:
+                    try:
+                        disk.write_bytes(data)
+                    except OSError:
+                        pass
+                return pos, data
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                for pos, data in pool.map(fetch, todo):
+                    results[pos] = data
+
+        # 按原顺序拼回
+        out = b"".join(results[pos] for pos, _, _ in chunks
+                       if pos in results)
+        return out
+
     def _read(self, start: int, length: int) -> bytes:
         """读取指定字节区间，带缓存与重试。
 
@@ -184,7 +240,7 @@ class RemoteTiff:
             return None
         return self.cache_dir / f"{self._file_key}_{start}_{length}.bin"
 
-    def _read_with_retry(self, start: int, length: int) -> bytes:
+    def _read_with_retry(self, start: int, length: int, conn_attr=None) -> bytes:
         """把请求切成小块，逐块取回。
 
         实测 GLAD 服务器的连接稳定性与块大小强相关（同一偏移重复 3 次）：
@@ -193,6 +249,9 @@ class RemoteTiff:
           1MB   → 成功 1/3
           8MB   → 成功 1/3
         所以用 64KB 小块，单次失败只重试那一块，不影响整体进度。
+
+        conn_attr：传入 threading.local() 时，连接存在线程局部，
+        多线程并行时各线程互不干扰（持久连接不能跨线程共享）。
         """
         CHUNK = 64 * 1024
         parts: list[bytes] = []
@@ -201,7 +260,7 @@ class RemoteTiff:
 
         while remaining > 0:
             want = min(CHUNK, remaining)
-            got = self._read_once(pos, want)
+            got = self._read_once(pos, want, conn_attr)
             if not got:
                 raise IOError(f"读取偏移 {pos} 起 {want} 字节失败")
             parts.append(got)
@@ -210,7 +269,7 @@ class RemoteTiff:
 
         return b"".join(parts)
 
-    def _read_once(self, start: int, length: int) -> bytes:
+    def _read_once(self, start: int, length: int, conn_attr=None) -> bytes:
         """单次 Range 请求，用持久连接。
 
         **为什么不用 urllib**：实测 urllib 每次请求都新建 TCP + TLS 连接，
@@ -219,6 +278,9 @@ class RemoteTiff:
 
         改用 http.client.HTTPSConnection 保持长连接，
         一次握手后连续发多个 Range 请求，失败时重建连接重试。
+
+        conn_attr：threading.local() 对象，连接存在其中，
+        保证多线程并行时每个线程有自己的连接。
         """
         import http.client
         import time
@@ -229,18 +291,27 @@ class RemoteTiff:
 
         for attempt in range(6):
             try:
-                if self._conn is None:
+                # 选连接：线程局部优先，否则用实例级
+                if conn_attr is not None:
+                    conn = getattr(conn_attr, "conn", None)
+                    holder = conn_attr
+                else:
+                    conn = self._conn
+                    holder = self
+
+                if conn is None:
                     parsed = urllib.parse.urlsplit(self.url)
                     port = parsed.port or (443 if parsed.scheme == "https" else 80)
                     if parsed.scheme == "https":
-                        self._conn = http.client.HTTPSConnection(
+                        conn = http.client.HTTPSConnection(
                             parsed.hostname, port, timeout=self.timeout,
                             context=self._ssl_context())
                     else:
-                        self._conn = http.client.HTTPConnection(
+                        conn = http.client.HTTPConnection(
                             parsed.hostname, port, timeout=self.timeout)
+                    holder.conn = conn
 
-                self._conn.request(
+                conn.request(
                     "GET", self._path,
                     headers={
                         "Range": f"bytes={start}-{end}",
@@ -249,12 +320,12 @@ class RemoteTiff:
                         "Connection": "keep-alive",
                     },
                 )
-                resp = self._conn.getresponse()
+                resp = conn.getresponse()
                 data = resp.read()
 
                 if resp.status not in (200, 206):
                     last_error = IOError(f"HTTP {resp.status}")
-                    self._close_conn()
+                    self._close_conn(conn_attr)
                     continue
 
                 if len(data) > length:
@@ -264,14 +335,25 @@ class RemoteTiff:
                 last_error = IOError("空响应")
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
-                self._close_conn()
+                self._close_conn(conn_attr)
 
             # 退避：0.5 / 1 / 2 / 4 / 6 / 6 秒
             time.sleep(min(0.5 * (2 ** attempt), 6.0))
 
         raise IOError(f"Range 请求失败（偏移 {start}，长度 {length}）：{last_error}")
 
-    def _close_conn(self) -> None:
+    def _close_conn(self, conn_attr=None) -> None:
+        """关闭连接。传 conn_attr 时只关线程局部的那个。"""
+        if conn_attr is not None:
+            conn = getattr(conn_attr, "conn", None)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                conn_attr.conn = None
+            return
+
         if self._conn is not None:
             try:
                 self._conn.close()
