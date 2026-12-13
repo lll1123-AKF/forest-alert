@@ -94,21 +94,44 @@ def download_with_resume(url: str, dest: Path, max_retries: int = MAX_RETRIES) -
 def load_env_value(name: str) -> str:
     """从 .env 读取指定配置项。找不到返回空串。
 
-    .env 里的占位符（如 sk-你的key）视为未配置。
+    两个实战踩过的坑在这里一并处理：
+      1. **BOM**：PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会写入 UTF-8 BOM，
+         第一行的 key 会带上 \\ufeff 前缀，导致服务端拒绝。
+         → 用 utf-8-sig 读取，它会自动剥离 BOM。
+      2. **占位符**：模板里的 sk-你的key 会被误当成真实值。
+         → 显式识别并返回空串。
+
+    另外做长度合理性检查：GFW 的 key 是 36 位 UUID，
+    FIRMS 的 key 是 32 位十六进制。长度不对说明抄错了，直接当未配置处理。
     """
     env_file = Path(__file__).resolve().parents[1] / ".env"
     if not env_file.exists():
         return ""
+
     prefix = f"{name}="
-    for raw in env_file.read_text(encoding="utf-8").splitlines():
+    # utf-8-sig 兼容有无 BOM 两种情况
+    for raw in env_file.read_text(encoding="utf-8-sig").splitlines():
         line = raw.strip()
         if line.startswith(prefix):
             value = line.split("=", 1)[1].strip().strip('"').strip("'")
             # 跳过模板占位符
             if not value or "你的" in value or "here" in value.lower():
                 return ""
+            # 长度合理性检查
+            expected = _EXPECTED_KEY_LENGTH.get(name)
+            if expected and len(value) != expected:
+                print(f"  ⚠ .env 里的 {name} 长度为 {len(value)}，"
+                      f"预期 {expected}，疑似抄写不完整，按未配置处理")
+                return ""
             return value
     return ""
+
+
+# 各类 key 的预期长度（用于识别抄写不完整）
+_EXPECTED_KEY_LENGTH = {
+    "FIRMS_MAP_KEY": 32,   # 十六进制
+    "GFW_API_KEY": 36,     # UUID 格式
+}
 
 
 def load_env_key() -> str:
