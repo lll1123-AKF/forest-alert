@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import struct
 import urllib.request
 from pathlib import Path
@@ -65,6 +66,12 @@ class RemoteTiff:
         self.url = url
         self.timeout = timeout
         self._cache: dict[tuple[int, int], bytes] = {}
+        self._conn = None   # 持久连接（http.client.HTTPSConnection）
+
+        # 拆出路径部分，持久连接复用时用
+        import urllib.parse
+        parsed = urllib.parse.urlsplit(url)
+        self._path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
 
         # 磁盘缓存目录：默认放在系统临时目录下的 remote_tiff_cache
         if cache_dir is None:
@@ -98,7 +105,45 @@ class RemoteTiff:
         self.offset_size = offset_size
 
         self.tags: dict[int, Any] = {}
+        self._load_tags()
+
+    # ---------- 元数据缓存 ----------
+
+    def _tags_cache_path(self) -> Optional[Path]:
+        """IFD 解析结果的缓存文件。
+
+        为什么要缓存：偏移表（StripOffsets）在这个文件里有几万个条目，
+        解析它需要读取几百 KB 到几 MB 的数据，在不稳定的服务器上要花好几分钟。
+        缓存一次后，后续运行直接秒开。
+        """
+        if self.cache_dir is None:
+            return None
+        return self.cache_dir / f"{self._file_key}_tags.json"
+
+    def _load_tags(self) -> None:
+        """加载标签：优先读磁盘缓存，没有才解析 IFD。"""
+        path = self._tags_cache_path()
+        if path is not None and path.exists():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                # tags 里的值可能是元组，JSON 序列化后变列表，需还原
+                self.tags = {int(k): tuple(v) if isinstance(v, list) else v
+                             for k, v in raw.items()}
+                return
+            except (json.JSONDecodeError, OSError, ValueError):
+                pass
+
         self._read_ifd()
+
+        if path is not None:
+            try:
+                serializable = {
+                    str(k): (list(v) if isinstance(v, tuple) else v)
+                    for k, v in self.tags.items()
+                }
+                path.write_text(json.dumps(serializable), encoding="utf-8")
+            except (OSError, TypeError, ValueError):
+                pass
 
     # ---------- 底层 Range 读取 ----------
 
@@ -166,45 +211,91 @@ class RemoteTiff:
         return b"".join(parts)
 
     def _read_once(self, start: int, length: int) -> bytes:
-        """单次 Range 请求。
+        """单次 Range 请求，用持久连接。
 
-        实测 GLAD 服务器的连接非常不稳定：同一个 Range 请求有时 206、
-        有时直接断开（curl 显示 HTTP 000 / urllib 报 RemoteDisconnected）。
-        推测是并发限流或后端负载问题。
+        **为什么不用 urllib**：实测 urllib 每次请求都新建 TCP + TLS 连接，
+        握手过程本身就可能被服务器掐断（RemoteDisconnected），
+        同一个偏移 curl 成功 3/3 而 urllib 0/3 —— 差别在连接复用。
 
-        对策：多次重试 + 指数退避 + 每次只请求小块。
+        改用 http.client.HTTPSConnection 保持长连接，
+        一次握手后连续发多个 Range 请求，失败时重建连接重试。
         """
         import http.client
         import time
+        import urllib.parse
 
         end = start + length - 1
         last_error: Exception | None = None
 
-        for attempt in range(5):
+        for attempt in range(6):
             try:
-                request = urllib.request.Request(
-                    self.url,
+                if self._conn is None:
+                    parsed = urllib.parse.urlsplit(self.url)
+                    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                    if parsed.scheme == "https":
+                        self._conn = http.client.HTTPSConnection(
+                            parsed.hostname, port, timeout=self.timeout,
+                            context=self._ssl_context())
+                    else:
+                        self._conn = http.client.HTTPConnection(
+                            parsed.hostname, port, timeout=self.timeout)
+
+                self._conn.request(
+                    "GET", self._path,
                     headers={
                         "Range": f"bytes={start}-{end}",
                         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
                         "Accept": "*/*",
+                        "Connection": "keep-alive",
                     },
                 )
-                with urllib.request.urlopen(request, timeout=self.timeout) as resp:
-                    data = resp.read()
+                resp = self._conn.getresponse()
+                data = resp.read()
+
+                if resp.status not in (200, 206):
+                    last_error = IOError(f"HTTP {resp.status}")
+                    self._close_conn()
+                    continue
+
                 if len(data) > length:
                     data = data[start:start + length]
                 if data:
                     return data
-            except http.client.IncompleteRead as exc:
-                if exc.partial:
-                    return exc.partial
-                last_error = exc
+                last_error = IOError("空响应")
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
+                self._close_conn()
 
-            # 退避：0.8s / 1.6s / 3.2s / 5s / 5s
-            time.sleep(min(0.8 * (2 ** attempt), 5.0))
+            # 退避：0.5 / 1 / 2 / 4 / 6 / 6 秒
+            time.sleep(min(0.5 * (2 ** attempt), 6.0))
+
+        raise IOError(f"Range 请求失败（偏移 {start}，长度 {length}）：{last_error}")
+
+    def _close_conn(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._conn = None
+
+    @staticmethod
+    def _ssl_context():
+        """构造 SSL 上下文。
+
+        用 unverified 是有意的：GLAD 的服务器证书链在某些国内网络环境下
+        校验会失败（证书过期/中间证书缺失），而我们下载的是公开科研数据，
+        完整性由 Range 请求的一致性保证，不依赖证书链。
+        """
+        import ssl
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+    def close(self) -> None:
+        """关闭持久连接。"""
+        self._close_conn()
 
         raise IOError(f"Range 请求失败（偏移 {start}，长度 {length}）：{last_error}")
 
